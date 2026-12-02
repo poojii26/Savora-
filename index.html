@@ -22,23 +22,6 @@
       rel="stylesheet"
     />
   </head>
-  const path = require("path");
-  const express = require("express");
-
-// 1. Put all /api routes first
-// app.use("/api", apiRoutes);
-
-// 2. Serve the built frontend folder (adjust "dist" or "build" to match your project)
-const frontendBuildPath = path.join(__dirname, "dist");
-app.use(express.static(frontendBuildPath));
-
-// 3. Fallback so refreshing or visiting /backend-history loads your frontend app
-app.use((req, res, next) => {
-  if (req.method === "GET" && !req.path.startsWith("/api")) {
-    return res.sendFile(path.join(frontendBuildPath, "index.html"));
-  }
-  next();
-});
   <body class="bg-[#F6F5F0] text-[#141412] dark:bg-[#0B0B0A] dark:text-[#F3F2EC] antialiased selection:bg-[#C84B16]/20 selection:text-[#141412] dark:selection:text-[#F3F2EC]">
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
