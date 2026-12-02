@@ -24,7 +24,9 @@ import type {
 type ActiveTab = 'menu' | 'login' | 'payment' | 'orders' | 'admin';
 
 export default function App() {
-  if (typeof window !== 'undefined' && window.location.pathname === '/backend-history') {
+  const normalizedPath =
+    typeof window !== 'undefined' ? window.location.pathname.replace(/\/+$/, '') : '';
+  if (normalizedPath === '/backend-history') {
     return <BackendHistoryPage />;
   }
 
