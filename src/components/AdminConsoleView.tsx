@@ -248,7 +248,7 @@ export function AdminConsoleView({
 
         <div className="flex flex-wrap items-center gap-2.5">
           <a
-            href="/backend-history"
+            href="/?page=backend-history"
             target="_blank"
             rel="noopener noreferrer"
             className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-[#141412] dark:text-[#F3F2EC] bg-white dark:bg-[#151513] border border-[#DFDDD4] dark:border-[#2C2B27] rounded-md hover:border-[#C84B16] dark:hover:border-[#E96832] whitespace-nowrap shrink-0"

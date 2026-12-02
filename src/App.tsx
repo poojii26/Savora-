@@ -24,10 +24,16 @@ import type {
 type ActiveTab = 'menu' | 'login' | 'payment' | 'orders' | 'admin';
 
 export default function App() {
-  const normalizedPath =
-    typeof window !== 'undefined' ? window.location.pathname.replace(/\/+$/, '') : '';
-  if (normalizedPath === '/backend-history') {
-    return <BackendHistoryPage />;
+  if (typeof window !== 'undefined') {
+    const normalizedPath = decodeURIComponent(window.location.pathname).trim().replace(/\/+$/, '');
+    const pageParam = new URLSearchParams(window.location.search).get('page');
+    if (
+      normalizedPath === '/backend-history' ||
+      pageParam === 'backend-history' ||
+      window.location.hash === '#backend-history'
+    ) {
+      return <BackendHistoryPage />;
+    }
   }
 
   return <SavoraMainApp />;
@@ -669,7 +675,7 @@ function SavoraMainApp() {
               </button>
             ))}
             <a
-              href="/backend-history"
+              href="/?page=backend-history"
               target="_blank"
               rel="noopener noreferrer"
               className="inline-flex items-center gap-1 hover:text-[#C84B16] dark:hover:text-[#E96832]"

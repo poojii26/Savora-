@@ -114,7 +114,7 @@ export function TrackOrderView({
         </div>
         <div className="flex items-center gap-2.5">
           <a
-            href="/backend-history"
+            href="/?page=backend-history"
             target="_blank"
             rel="noopener noreferrer"
             className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#52524E] dark:text-[#B8B6AE] bg-white dark:bg-[#151513] border border-[#E4E2DA] dark:border-[#272623] rounded-md hover:border-[#C84B16] dark:hover:border-[#E96832] whitespace-nowrap shrink-0"
