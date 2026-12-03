@@ -40,22 +40,38 @@ function parseArray(val: unknown): string[] {
   return [];
 }
 
+function cleanEnvValue(val: string | undefined): string {
+  if (!val) return '';
+  return val.trim().replace(/^["']|["']$/g, '').trim();
+}
+
 function resolveSupabaseEnv(): { url: string; key: string } {
-  const url = (
+  const url = cleanEnvValue(
     process.env.SUPABASE_URL ||
-    process.env.VITE_SUPABASE_URL ||
-    process.env.NEXT_PUBLIC_SUPABASE_URL ||
-    ''
-  ).trim();
-  const key = (
+      process.env.VITE_SUPABASE_URL ||
+      process.env.NEXT_PUBLIC_SUPABASE_URL
+  ).replace(/\/+$/, '');
+  const key = cleanEnvValue(
     process.env.SUPABASE_SERVICE_ROLE_KEY ||
-    process.env.SUPABASE_SECRET_KEY ||
-    process.env.SUPABASE_KEY ||
-    process.env.SUPABASE_ANON_KEY ||
-    process.env.VITE_SUPABASE_ANON_KEY ||
-    ''
-  ).trim();
+      process.env.SUPABASE_SECRET_KEY ||
+      process.env.SUPABASE_KEY ||
+      process.env.SUPABASE_ANON_KEY ||
+      process.env.VITE_SUPABASE_ANON_KEY
+  );
   return { url, key };
+}
+
+export function getSupabaseEnvDiagnostics(): {
+  hasUrl: boolean;
+  hasValidUrl: boolean;
+  hasKey: boolean;
+} {
+  const { url, key } = resolveSupabaseEnv();
+  return {
+    hasUrl: url.length > 0,
+    hasValidUrl: url.startsWith('https://'),
+    hasKey: key.length > 0,
+  };
 }
 
 export function detectSupabaseKeyRole(): 'service_role' | 'anon' | 'unknown' | 'unconfigured' {

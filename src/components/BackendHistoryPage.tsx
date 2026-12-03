@@ -19,6 +19,7 @@ interface HistoryPayload {
     configured: boolean;
     connected: boolean;
     keyRole?: 'service_role' | 'anon' | 'unknown' | 'unconfigured';
+    envStatus?: { hasUrl: boolean; hasValidUrl: boolean; hasKey: boolean };
     lastError: string | null;
   };
   orders: OrderRecord[];
@@ -385,8 +386,21 @@ export function BackendHistoryPage() {
                       </p>
                       <p>
                         Add <code className="font-mono">SUPABASE_URL</code> and{' '}
-                        <code className="font-mono">SUPABASE_SERVICE_ROLE_KEY</code> in server Secrets and run{' '}
-                        <code className="font-mono">supabase/schema.sql</code> in Supabase SQL Editor to store and view all order history live under Supabase—or click <strong>Export Supabase SQL</strong> above to load this history right now.
+                        <code className="font-mono">SUPABASE_SERVICE_ROLE_KEY</code> in{' '}
+                        <strong>Render → Environment Variables</strong> (or AI Studio Secrets) and run{' '}
+                        <code className="font-mono">supabase/schema.sql</code> in Supabase SQL Editor.
+                        {data.supabaseStatus?.envStatus && (
+                          <span className="block mt-1 font-mono text-[11px] opacity-85">
+                            Env check: SUPABASE_URL=
+                            {data.supabaseStatus.envStatus.hasValidUrl
+                              ? 'valid'
+                              : data.supabaseStatus.envStatus.hasUrl
+                              ? 'invalid (must start with https://)'
+                              : 'missing'}{' '}
+                            · SUPABASE_SERVICE_ROLE_KEY=
+                            {data.supabaseStatus.envStatus.hasKey ? 'present' : 'missing'}
+                          </span>
+                        )}
                       </p>
                     </>
                   )}

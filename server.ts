@@ -14,7 +14,7 @@ import type {
   SplitMode,
 } from './src/types.ts';
 
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
 const ALLOWED_ALLERGENS = new Set([
   'Peanuts',
   'Tree Nuts',

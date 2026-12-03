@@ -3,6 +3,7 @@ import * as sqliteDb from './db.ts';
 import {
   createSupabaseClientIfConfigured,
   detectSupabaseKeyRole,
+  getSupabaseEnvDiagnostics,
   SupabaseStore,
 } from './supabase-store.ts';
 import type {
@@ -82,11 +83,13 @@ export const store = {
     configured: boolean;
     connected: boolean;
     keyRole: 'service_role' | 'anon' | 'unknown' | 'unconfigured';
+    envStatus: { hasUrl: boolean; hasValidUrl: boolean; hasKey: boolean };
     lastError: string | null;
   } => ({
     configured: Boolean(supabaseStore),
     connected: Boolean(supabaseStore) && lastSupabaseError === null,
     keyRole: detectSupabaseKeyRole(),
+    envStatus: getSupabaseEnvDiagnostics(),
     lastError: lastSupabaseError,
   }),
 
@@ -97,6 +100,7 @@ export const store = {
       configured: boolean;
       connected: boolean;
       keyRole: 'service_role' | 'anon' | 'unknown' | 'unconfigured';
+      envStatus: { hasUrl: boolean; hasValidUrl: boolean; hasKey: boolean };
       lastError: string | null;
     };
     counts: Record<string, number> | null;
@@ -119,6 +123,7 @@ export const store = {
           configured: true,
           connected: true,
           keyRole: diag.keyRole,
+          envStatus: getSupabaseEnvDiagnostics(),
           lastError: null,
         },
         counts: diag.counts,

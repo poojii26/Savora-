@@ -145,7 +145,13 @@ export const api = {
     request<{
       currentUser: AuthUser | null;
       storageDriver: 'sqlite' | 'supabase';
-      supabaseStatus?: { configured: boolean; connected: boolean; lastError: string | null };
+      supabaseStatus?: {
+        configured: boolean;
+        connected: boolean;
+        keyRole?: 'service_role' | 'anon' | 'unknown' | 'unconfigured';
+        envStatus?: { hasUrl: boolean; hasValidUrl: boolean; hasKey: boolean };
+        lastError: string | null;
+      };
       orders: OrderRecord[];
       groupOrders: GroupOrder[];
       kitchens: Kitchen[];
