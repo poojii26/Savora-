@@ -362,6 +362,7 @@ async function startServer(): Promise<void> {
         res.json({
           currentUser: payload.currentUser,
           storageDriver: payload.storageDriver,
+          supabaseStatus: store.getSupabaseStatus(),
           orders: payload.orders,
           groupOrders: payload.groupOrders,
           kitchens: payload.kitchens,
@@ -374,6 +375,15 @@ async function startServer(): Promise<void> {
       }
     }
   );
+
+  app.post('/api/admin/sync-supabase', requireRole(['admin']), async (_req: Request, res: Response) => {
+    const result = await store.syncLocalHistoryToSupabase();
+    if (!result.ok) {
+      res.status(400).json({ error: result.error || 'Supabase sync failed.' });
+      return;
+    }
+    res.json(result);
+  });
 
   app.put('/api/profile', async (req: AuthenticatedRequest, res: Response) => {
     try {

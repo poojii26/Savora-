@@ -21,6 +21,7 @@ import type {
 } from '../src/types.ts';
 
 let supabaseStore: SupabaseStore | null = null;
+let lastSupabaseError: string | null = null;
 const supabaseClient = createSupabaseClientIfConfigured();
 if (supabaseClient) {
   supabaseStore = new SupabaseStore(supabaseClient);
@@ -37,14 +38,49 @@ async function withStore<T>(
     return sqliteFn();
   }
   try {
-    return await supaFn(supabaseStore);
+    const result = await supaFn(supabaseStore);
+    lastSupabaseError = null;
+    return result;
   } catch (err) {
+    lastSupabaseError = err instanceof Error ? err.message : 'Supabase operation failed.';
     console.warn('Supabase operation failed, falling back to local SQLite:', err);
     return sqliteFn();
   }
 }
 
 export const store = {
+  getSupabaseStatus: (): { configured: boolean; connected: boolean; lastError: string | null } => ({
+    configured: Boolean(supabaseStore),
+    connected: Boolean(supabaseStore) && lastSupabaseError === null,
+    lastError: lastSupabaseError,
+  }),
+
+  syncLocalHistoryToSupabase: async (): Promise<{
+    ok: boolean;
+    syncedOrders: number;
+    syncedGroupOrders: number;
+    error?: string;
+  }> => {
+    if (!supabaseStore) {
+      return {
+        ok: false,
+        syncedOrders: 0,
+        syncedGroupOrders: 0,
+        error: 'Supabase environment variables (SUPABASE_URL & SUPABASE_SERVICE_ROLE_KEY) are not configured.',
+      };
+    }
+    try {
+      await supabaseStore.ensureSeeded();
+      const res = await supabaseStore.syncLocalHistoryToSupabase();
+      lastSupabaseError = null;
+      return { ok: true, ...res };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to sync history to Supabase.';
+      lastSupabaseError = msg;
+      return { ok: false, syncedOrders: 0, syncedGroupOrders: 0, error: msg };
+    }
+  },
+
   getBootstrapData: (customerKey: string, currentUser: AuthUser | null = null): Promise<BootstrapPayload> =>
     withStore(
       (s) => s.getBootstrapData(customerKey, currentUser),

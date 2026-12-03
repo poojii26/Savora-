@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { ArrowLeft, Database, Download, LogOut, Search, Star } from 'lucide-react';
+import { ArrowLeft, CheckCircle2, Database, Download, LogOut, RefreshCw, Search, Star } from 'lucide-react';
 import { api } from '../api.ts';
 import type {
   AccountRecord,
@@ -15,11 +15,17 @@ import { ThemeToggle } from './ThemeToggle.tsx';
 interface HistoryPayload {
   currentUser: AuthUser | null;
   storageDriver: 'sqlite' | 'supabase';
+  supabaseStatus?: { configured: boolean; connected: boolean; lastError: string | null };
   orders: OrderRecord[];
   groupOrders: GroupOrder[];
   kitchens: Kitchen[];
   accounts: AccountRecord[];
   metrics: BootstrapPayload['metrics'];
+}
+
+function sqlLiteral(val: string | null | undefined): string {
+  if (val === null || val === undefined) return 'NULL';
+  return `'${String(val).replace(/'/g, "''")}'`;
 }
 
 export function BackendHistoryPage() {
@@ -35,6 +41,8 @@ export function BackendHistoryPage() {
   const [authRequired, setAuthRequired] = useState(false);
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState('all');
+  const [syncingSupabase, setSyncingSupabase] = useState(false);
+  const [syncMessage, setSyncMessage] = useState<string | null>(null);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -143,6 +151,64 @@ export function BackendHistoryPage() {
     URL.revokeObjectURL(url);
   };
 
+  const handleSyncToSupabase = async () => {
+    setSyncingSupabase(true);
+    setSyncMessage(null);
+    try {
+      const res = await api.syncSupabaseHistory();
+      setSyncMessage(
+        `Synced ${res.syncedOrders} order(s) and ${res.syncedGroupOrders} group session(s) into Supabase.`
+      );
+      await loadHistory();
+    } catch (err) {
+      setSyncMessage(err instanceof Error ? err.message : 'Unable to sync history to Supabase.');
+    } finally {
+      setSyncingSupabase(false);
+    }
+  };
+
+  const exportSupabaseSql = () => {
+    const lines: string[] = [
+      '-- Savora FDMS — Supabase PostgreSQL Order History Export',
+      '-- Ensure supabase/schema.sql has been executed first in your Supabase SQL Editor.',
+      '',
+    ];
+
+    for (const o of filteredOrders) {
+      lines.push(
+        `INSERT INTO orders (order_code, customer_key, customer_name, customer_phone, kitchen_id, kitchen_name, locality, delivery_address, pin_code, status, delivery_pin, estimated_minutes, subtotal_inr, delivery_fee_inr, discount_inr, total_inr, payment_method, coupon_code, eco_delivery, allergy_notes, group_order_code, split_mode, rating, feedback_text, created_at, updated_at)`
+      );
+      lines.push(
+        `SELECT ${sqlLiteral(o.orderCode)}, 'default', ${sqlLiteral(o.customerName)}, ${sqlLiteral(o.customerPhone)}, k.id, ${sqlLiteral(o.kitchenName)}, ${sqlLiteral(o.locality)}, ${sqlLiteral(o.deliveryAddress)}, ${sqlLiteral(o.pinCode)}, ${sqlLiteral(o.status)}, ${sqlLiteral(o.deliveryPin)}, ${o.estimatedMinutes}, ${o.subtotalInr}, ${o.deliveryFeeInr}, ${o.discountInr}, ${o.totalInr}, ${sqlLiteral(o.paymentMethod)}, ${sqlLiteral(o.couponCode)}, ${o.ecoDelivery ? 'TRUE' : 'FALSE'}, ${sqlLiteral(o.allergyNotes)}, ${sqlLiteral(o.groupOrderCode)}, ${sqlLiteral(o.splitMode)}, ${o.rating ?? 'NULL'}, ${sqlLiteral(o.feedbackText)}, ${sqlLiteral(o.createdAt)}, ${sqlLiteral(o.updatedAt)}`
+      );
+      lines.push(
+        `FROM kitchens k WHERE k.name = ${sqlLiteral(o.kitchenName)} ON CONFLICT (order_code) DO NOTHING;`
+      );
+      for (const item of o.items) {
+        lines.push(
+          `INSERT INTO order_items (order_id, menu_item_id, item_name, unit_price_inr, quantity, participant_name, allergens_json)`
+        );
+        lines.push(
+          `SELECT ord.id, ${item.menuItemId}, ${sqlLiteral(item.itemName)}, ${item.unitPriceInr}, ${item.quantity}, ${sqlLiteral(item.participantName)}, ${sqlLiteral(JSON.stringify(item.allergens))}::jsonb`
+        );
+        lines.push(
+          `FROM orders ord WHERE ord.order_code = ${sqlLiteral(o.orderCode)} AND NOT EXISTS (SELECT 1 FROM order_items oi WHERE oi.order_id = ord.id AND oi.item_name = ${sqlLiteral(item.itemName)});`
+        );
+      }
+      lines.push('');
+    }
+
+    const blob = new Blob([lines.join('\n')], { type: 'application/sql;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'savora-supabase-history.sql';
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  };
+
   return (
     <div className="min-h-screen bg-[#F6F5F0] dark:bg-[#0B0B0A] text-[#141412] dark:text-[#F3F2EC]">
       <header className="sticky top-0 z-40 bg-white/95 dark:bg-[#141412]/95 backdrop-blur border-b border-[#E4E2DA] dark:border-[#272623]">
@@ -225,14 +291,85 @@ export function BackendHistoryPage() {
                 </p>
               </div>
 
-              <button
-                type="button"
-                onClick={exportHistoryCsv}
-                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#141412] dark:bg-[#F3F2EC] dark:text-[#141412] rounded-md hover:bg-[#C84B16] dark:hover:bg-[#E96832] dark:hover:text-white cursor-pointer w-fit"
-              >
-                <Download className="w-3.5 h-3.5" />
-                <span>Export History CSV</span>
-              </button>
+              <div className="flex flex-wrap items-center gap-2.5">
+                {data.storageDriver === 'supabase' && data.currentUser?.role === 'admin' && (
+                  <button
+                    type="button"
+                    disabled={syncingSupabase}
+                    onClick={handleSyncToSupabase}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-[#15803D] rounded-md hover:opacity-90 cursor-pointer disabled:opacity-50"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${syncingSupabase ? 'animate-spin' : ''}`} />
+                    <span>{syncingSupabase ? 'Syncing...' : 'Sync Local History to Supabase'}</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={exportSupabaseSql}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-[#141412] dark:text-[#F3F2EC] bg-white dark:bg-[#151513] border border-[#DFDDD4] dark:border-[#2C2B27] rounded-md hover:border-[#C84B16] dark:hover:border-[#E96832] cursor-pointer"
+                >
+                  <Database className="w-3.5 h-3.5 text-[#C84B16] dark:text-[#E96832]" />
+                  <span>Export Supabase SQL</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={exportHistoryCsv}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#141412] dark:bg-[#F3F2EC] dark:text-[#141412] rounded-md hover:bg-[#C84B16] dark:hover:bg-[#E96832] dark:hover:text-white cursor-pointer w-fit"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>Export History CSV</span>
+                </button>
+              </div>
+            </div>
+
+            {/* Supabase Persistence Banner */}
+            <div
+              className={`p-4 rounded-xl border flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs ${
+                data.storageDriver === 'supabase'
+                  ? 'border-[#BBF7D0] dark:border-[#14532D] bg-[#F0FDF4] dark:bg-[#112619] text-[#166534] dark:text-[#86EFAC]'
+                  : 'border-[#E4E2DA] dark:border-[#272623] bg-white dark:bg-[#151513] text-[#52524E] dark:text-[#B8B6AE]'
+              }`}
+            >
+              <div className="flex items-start gap-2.5">
+                {data.storageDriver === 'supabase' ? (
+                  <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+                ) : (
+                  <Database className="w-4 h-4 shrink-0 mt-0.5 text-[#C84B16] dark:text-[#E96832]" />
+                )}
+                <div className="space-y-0.5">
+                  {data.storageDriver === 'supabase' ? (
+                    <>
+                      <p className="font-semibold">
+                        History is persisted live under Supabase PostgreSQL (`orders`, `order_items`, `group_orders`, `accounts`).
+                      </p>
+                      <p className="opacity-90">
+                        Seeded Bengaluru orders and newly placed orders automatically sync into your Supabase project tables.
+                      </p>
+                    </>
+                  ) : data.supabaseStatus?.configured && data.supabaseStatus.lastError ? (
+                    <>
+                      <p className="font-semibold text-[#DC2626] dark:text-[#F87171]">
+                        Supabase credentials detected, waiting for schema tables in Supabase SQL Editor.
+                      </p>
+                      <p>
+                        Run <code className="font-mono">supabase/schema.sql</code> in Supabase SQL Editor, then refresh this page ({data.supabaseStatus.lastError}).
+                      </p>
+                    </>
+                  ) : (
+                    <>
+                      <p className="font-semibold text-[#141412] dark:text-[#F3F2EC]">
+                        Ready for Supabase PostgreSQL Persistence
+                      </p>
+                      <p>
+                        Add <code className="font-mono">SUPABASE_URL</code> and{' '}
+                        <code className="font-mono">SUPABASE_SERVICE_ROLE_KEY</code> in server Secrets and run{' '}
+                        <code className="font-mono">supabase/schema.sql</code> in Supabase SQL Editor to store and view all order history live under Supabase—or click <strong>Export Supabase SQL</strong> above to load this history right now.
+                      </p>
+                    </>
+                  )}
+                  {syncMessage && <p className="font-semibold pt-1">{syncMessage}</p>}
+                </div>
+              </div>
             </div>
 
             {/* Summary Metrics */}

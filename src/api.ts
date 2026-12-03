@@ -109,12 +109,18 @@ export const api = {
     request<{
       currentUser: AuthUser | null;
       storageDriver: 'sqlite' | 'supabase';
+      supabaseStatus?: { configured: boolean; connected: boolean; lastError: string | null };
       orders: OrderRecord[];
       groupOrders: GroupOrder[];
       kitchens: Kitchen[];
       accounts: AccountRecord[];
       metrics: BootstrapPayload['metrics'];
     }>('/api/history'),
+
+  syncSupabaseHistory: () =>
+    request<{ ok: boolean; syncedOrders: number; syncedGroupOrders: number }>('/api/admin/sync-supabase', {
+      method: 'POST',
+    }),
 
   updateProfile: (payload: {
     fullName: string;

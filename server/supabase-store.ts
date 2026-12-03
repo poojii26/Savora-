@@ -1,5 +1,10 @@
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
-import { computeCouponDiscount } from './db.ts';
+import {
+  computeCouponDiscount,
+  listCustomerKeysByOrder as listSqliteOrderCustomerKeys,
+  listGroupOrders as listSqliteGroupOrders,
+  listOrders as listSqliteOrders,
+} from './db.ts';
 import type {
   AccountRecord,
   AccountRole,
@@ -36,8 +41,20 @@ function parseArray(val: unknown): string[] {
 }
 
 export function createSupabaseClientIfConfigured(): SupabaseClient | null {
-  const url = process.env.SUPABASE_URL?.trim();
-  const key = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim();
+  const url = (
+    process.env.SUPABASE_URL ||
+    process.env.VITE_SUPABASE_URL ||
+    process.env.NEXT_PUBLIC_SUPABASE_URL ||
+    ''
+  ).trim();
+  const key = (
+    process.env.SUPABASE_SERVICE_ROLE_KEY ||
+    process.env.SUPABASE_SECRET_KEY ||
+    process.env.SUPABASE_KEY ||
+    process.env.SUPABASE_ANON_KEY ||
+    process.env.VITE_SUPABASE_ANON_KEY ||
+    ''
+  ).trim();
   if (!url || !key || !url.startsWith('https://')) {
     return null;
   }
@@ -61,6 +78,7 @@ export class SupabaseStore {
       throw new Error(`Supabase readiness check failed: ${error.message}`);
     }
     if (data && data.length > 0) {
+      await this.syncLocalHistoryToSupabase();
       this.seeded = true;
       return;
     }
@@ -113,6 +131,16 @@ export class SupabaseStore {
             is_signature: false,
             prep_minutes: 18,
           },
+          {
+            name: 'Burani Garlic Raita & Salan',
+            category: 'Accompaniments',
+            description: 'Roasted garlic yogurt paired with slow-simmered peanut and sesame mirchi ka salan.',
+            price_inr: 140,
+            allergens_json: ['Dairy', 'Peanuts', 'Sesame'],
+            dietary_tags_json: ['Pure Veg', 'Gluten Free'],
+            is_signature: false,
+            prep_minutes: 10,
+          },
         ],
       },
       {
@@ -153,9 +181,19 @@ export class SupabaseStore {
             prep_minutes: 14,
           },
           {
+            name: 'Mallige Idli & Podi Crisp',
+            category: 'Steamed Classics',
+            description: 'Cloud-soft steamed idlis tossed in toasted lentil-sesame gun powder.',
+            price_inr: 145,
+            allergens_json: ['Sesame'],
+            dietary_tags_json: ['Vegan', 'Gluten Free'],
+            is_signature: false,
+            prep_minutes: 12,
+          },
+          {
             name: 'Chikmagalur Brass Davara Filter Coffee',
             category: 'Beverages',
-            description: '80:20 Arabica-chicory decoction whisked with farm milk.',
+            description: '80:20 Arabica-chicory decoction whisked with farm milk or oat milk option.',
             price_inr: 95,
             allergens_json: ['Dairy'],
             dietary_tags_json: ['Pure Veg'],
@@ -201,6 +239,26 @@ export class SupabaseStore {
             is_signature: true,
             prep_minutes: 20,
           },
+          {
+            name: 'Tamarind Seer Fish Curry Bowl',
+            category: 'Coastal Mains',
+            description: 'Steamed red matta rice topped with kokum-tangy coastal fish curry and pickled shallots.',
+            price_inr: 460,
+            allergens_json: ['Shellfish'],
+            dietary_tags_json: ['Dairy Free', 'Gluten Free'],
+            is_signature: false,
+            prep_minutes: 24,
+          },
+          {
+            name: 'Roasted Cashew & Soy Pepper Tofu',
+            category: 'Small Plates',
+            description: 'Crisp organic tofu glazed in crushed black pepper, tamari, and roasted coastal cashews.',
+            price_inr: 295,
+            allergens_json: ['Soy', 'Tree Nuts'],
+            dietary_tags_json: ['Vegan'],
+            is_signature: false,
+            prep_minutes: 16,
+          },
         ],
       },
       {
@@ -228,6 +286,26 @@ export class SupabaseStore {
             dietary_tags_json: ['Pure Veg'],
             is_signature: true,
             prep_minutes: 15,
+          },
+          {
+            name: 'Roasted Pistachio & Dark Ganache Tart',
+            category: 'Patisserie',
+            description: '70% Idukki single-origin dark chocolate tart finished with Iranian pistachios.',
+            price_inr: 280,
+            allergens_json: ['Gluten', 'Dairy', 'Tree Nuts'],
+            dietary_tags_json: ['Pure Veg'],
+            is_signature: true,
+            prep_minutes: 12,
+          },
+          {
+            name: 'Avocado, Sesame & Chili Crisp Tartine',
+            category: 'Savory Plates',
+            description: 'Country sourdough toast topped with smashed avocado, toasted white sesame, and charred chili oil.',
+            price_inr: 310,
+            allergens_json: ['Gluten', 'Sesame'],
+            dietary_tags_json: ['Vegan'],
+            is_signature: false,
+            prep_minutes: 14,
           },
           {
             name: 'Coorg Estate Cascara Cold Brew',
@@ -278,6 +356,26 @@ export class SupabaseStore {
             is_signature: true,
             prep_minutes: 20,
           },
+          {
+            name: 'Crispy Peanut & Curry Leaf Chikki Bowl',
+            category: 'Sweets',
+            description: 'Organic Mandya jaggery brittle with roasted peanuts and dry ginger.',
+            price_inr: 120,
+            allergens_json: ['Peanuts'],
+            dietary_tags_json: ['Vegan', 'Gluten Free'],
+            is_signature: false,
+            prep_minutes: 8,
+          },
+          {
+            name: 'Spiced Kokum & Mint Buttermilk',
+            category: 'Beverages',
+            description: 'Chilled churned curd tempered with cumin, curry leaf, and grated ginger.',
+            price_inr: 90,
+            allergens_json: ['Dairy'],
+            dietary_tags_json: ['Pure Veg', 'Gluten Free'],
+            is_signature: false,
+            prep_minutes: 5,
+          },
         ],
       },
     ];
@@ -286,15 +384,23 @@ export class SupabaseStore {
       'Indiranagar Saffron Mutton Dum Handi': '/src/assets/images/dish_dum_biryani_1796222528754.jpg',
       'Jackfruit & Rosewater Subz Biryani': '/src/assets/images/dish_jackfruit_biryani_1796222550081.jpg',
       'Charred Pepper Chicken Seekh': '/src/assets/images/dish_pepper_seekh_1796222528994.jpg',
+      'Burani Garlic Raita & Salan': '/src/assets/images/dish_garlic_salan_1796222550746.jpg',
       'Cultured Ghee Benne Masala Dosa': '/src/assets/images/dish_masala_dosa_1796222529825.jpg',
       'Cold-Pressed Coconut Set Dosa': '/src/assets/images/dish_set_dosa_1796222550042.jpg',
+      'Mallige Idli & Podi Crisp': '/src/assets/images/dish_idli_podi_1796222530165.jpg',
       'Chikmagalur Brass Davara Filter Coffee': '/src/assets/images/dish_filter_coffee_1796222532282.jpg',
       'Kundapur Ghee Roast & Lacy Appam': '/src/assets/images/dish_coastal_appam_1796222530830.jpg',
       'Malabar Coconut Vegetable Stew & Appam': '/src/assets/images/dish_malabar_stew_1796222550143.jpg',
+      'Tamarind Seer Fish Curry Bowl': '/src/assets/images/dish_fish_curry_1796222551475.jpg',
+      'Roasted Cashew & Soy Pepper Tofu': '/src/assets/images/dish_pepper_tofu_1796222625035.jpg',
       'Malabar Cardamom & Pearl Sugar Knot': '/src/assets/images/dish_cardamom_knot_1796222625673.jpg',
+      'Roasted Pistachio & Dark Ganache Tart': '/src/assets/images/dish_pistachio_tart_1796222626235.jpg',
+      'Avocado, Sesame & Chili Crisp Tartine': '/src/assets/images/dish_avocado_tartine_1796222626555.jpg',
       'Coorg Estate Cascara Cold Brew': '/src/assets/images/dish_cold_brew_1796222627294.jpg',
       'Malleshwaram Grand Brass Thali': '/src/assets/images/dish_brass_thali_1796222627176.jpg',
       'Jain Satvik No-Onion-Garlic Meal Box': '/src/assets/images/dish_satvik_box_1796222628289.jpg',
+      'Crispy Peanut & Curry Leaf Chikki Bowl': '/src/assets/images/dish_chikki_bowl_1796222628791.jpg',
+      'Spiced Kokum & Mint Buttermilk': '/src/assets/images/dish_kokum_buttermilk_1796222628271.jpg',
     };
 
     for (const k of seedKitchens) {
@@ -327,12 +433,28 @@ export class SupabaseStore {
         assigned_kitchen_name: null,
       },
       {
+        full_name: 'Meera Deshmukh',
+        email: 'meera.d@indiranagarstudio.in',
+        phone: '+91 98801 44218',
+        role: 'customer',
+        status: 'active',
+        assigned_kitchen_name: null,
+      },
+      {
         full_name: 'Chef Farhan Qureshi',
         email: 'farhan@nizamclay.in',
         phone: '+91 99001 71204',
         role: 'kitchen_staff',
         status: 'active',
         assigned_kitchen_name: 'Nizam Clay & Saffron',
+      },
+      {
+        full_name: 'Chef Raghavendra Rao',
+        email: 'raghav@jayanagartiffin.in',
+        phone: '+91 98455 31092',
+        role: 'kitchen_staff',
+        status: 'active',
+        assigned_kitchen_name: 'Jayanagar Tiffin Atelier',
       },
       {
         full_name: 'Poojitha Adoni',
@@ -351,7 +473,7 @@ export class SupabaseStore {
       allergies_json: ['Peanuts'],
       strict_guardrail: true,
       dietary_preference: 'No preference',
-    });
+    }, { onConflict: 'customer_key' });
 
     await this.client.from('saved_addresses').insert([
       {
@@ -376,7 +498,133 @@ export class SupabaseStore {
       },
     ]);
 
+    await this.syncLocalHistoryToSupabase();
     this.seeded = true;
+  }
+
+  async syncLocalHistoryToSupabase(): Promise<{ syncedOrders: number; syncedGroupOrders: number }> {
+    const localOrders = listSqliteOrders();
+    const localKeys = listSqliteOrderCustomerKeys();
+    const localGroups = listSqliteGroupOrders();
+
+    const [{ data: supaKitchens }, { data: supaMenuItems }, { data: existingOrders }, { data: existingGroups }] =
+      await Promise.all([
+        this.client.from('kitchens').select('id, name'),
+        this.client.from('menu_items').select('id, kitchen_id, name'),
+        this.client.from('orders').select('order_code'),
+        this.client.from('group_orders').select('code'),
+      ]);
+
+    const kitchenIdByName = new Map<string, number>(
+      (supaKitchens ?? []).map((k) => [String(k.name), Number(k.id)])
+    );
+    const menuIdByKitchenAndName = new Map<string, number>(
+      (supaMenuItems ?? []).map((m) => [`${Number(m.kitchen_id)}:${String(m.name)}`, Number(m.id)])
+    );
+    const existingOrderCodes = new Set((existingOrders ?? []).map((o) => String(o.order_code)));
+    const existingGroupCodes = new Set((existingGroups ?? []).map((g) => String(g.code)));
+
+    let syncedOrders = 0;
+    for (const order of localOrders) {
+      if (existingOrderCodes.has(order.orderCode)) continue;
+      const supaKitchenId = kitchenIdByName.get(order.kitchenName);
+      if (!supaKitchenId) continue;
+
+      const { data: insertedOrder, error: oErr } = await this.client
+        .from('orders')
+        .insert({
+          order_code: order.orderCode,
+          customer_key: localKeys.get(order.id) ?? 'default',
+          customer_name: order.customerName,
+          customer_phone: order.customerPhone,
+          kitchen_id: supaKitchenId,
+          kitchen_name: order.kitchenName,
+          locality: order.locality,
+          delivery_address: order.deliveryAddress,
+          pin_code: order.pinCode,
+          status: order.status,
+          delivery_pin: order.deliveryPin,
+          estimated_minutes: order.estimatedMinutes,
+          subtotal_inr: order.subtotalInr,
+          delivery_fee_inr: order.deliveryFeeInr,
+          discount_inr: order.discountInr,
+          total_inr: order.totalInr,
+          payment_method: order.paymentMethod,
+          coupon_code: order.couponCode,
+          eco_delivery: order.ecoDelivery,
+          allergy_notes: order.allergyNotes,
+          group_order_code: order.groupOrderCode,
+          split_mode: order.splitMode,
+          rating: order.rating,
+          feedback_text: order.feedbackText,
+          created_at: order.createdAt,
+          updated_at: order.updatedAt,
+        })
+        .select('id')
+        .single();
+
+      if (oErr || !insertedOrder) continue;
+
+      if (order.items.length > 0) {
+        await this.client.from('order_items').insert(
+          order.items.map((item) => ({
+            order_id: insertedOrder.id,
+            menu_item_id:
+              menuIdByKitchenAndName.get(`${supaKitchenId}:${item.itemName}`) ?? item.menuItemId,
+            item_name: item.itemName,
+            unit_price_inr: item.unitPriceInr,
+            quantity: item.quantity,
+            participant_name: item.participantName,
+            allergens_json: item.allergens,
+          }))
+        );
+      }
+      syncedOrders += 1;
+    }
+
+    let syncedGroupOrders = 0;
+    for (const grp of localGroups) {
+      if (existingGroupCodes.has(grp.code)) continue;
+      const supaKitchenId = kitchenIdByName.get(grp.kitchenName);
+      if (!supaKitchenId) continue;
+
+      const { data: insertedGrp, error: gErr } = await this.client
+        .from('group_orders')
+        .insert({
+          code: grp.code,
+          title: grp.title,
+          kitchen_id: supaKitchenId,
+          host_name: grp.hostName,
+          split_mode: grp.splitMode,
+          status: grp.status,
+          created_at: grp.createdAt,
+        })
+        .select('id')
+        .single();
+
+      if (gErr || !insertedGrp) continue;
+
+      const mappedGroupItems = grp.items
+        .map((item) => {
+          const supaMenuId = menuIdByKitchenAndName.get(`${supaKitchenId}:${item.itemName}`);
+          if (!supaMenuId) return null;
+          return {
+            group_order_id: insertedGrp.id,
+            participant_name: item.participantName,
+            menu_item_id: supaMenuId,
+            quantity: item.quantity,
+            allergy_note: item.allergyNote,
+          };
+        })
+        .filter((r): r is NonNullable<typeof r> => r !== null);
+
+      if (mappedGroupItems.length > 0) {
+        await this.client.from('group_order_items').insert(mappedGroupItems);
+      }
+      syncedGroupOrders += 1;
+    }
+
+    return { syncedOrders, syncedGroupOrders };
   }
 
   async getOrCreateProfile(customerKey: string): Promise<CustomerProfile> {
