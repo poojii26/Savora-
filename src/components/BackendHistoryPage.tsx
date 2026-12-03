@@ -15,7 +15,12 @@ import { ThemeToggle } from './ThemeToggle.tsx';
 interface HistoryPayload {
   currentUser: AuthUser | null;
   storageDriver: 'sqlite' | 'supabase';
-  supabaseStatus?: { configured: boolean; connected: boolean; lastError: string | null };
+  supabaseStatus?: {
+    configured: boolean;
+    connected: boolean;
+    keyRole?: 'service_role' | 'anon' | 'unknown' | 'unconfigured';
+    lastError: string | null;
+  };
   orders: OrderRecord[];
   groupOrders: GroupOrder[];
   kitchens: Kitchen[];
@@ -292,6 +297,14 @@ export function BackendHistoryPage() {
               </div>
 
               <div className="flex flex-wrap items-center gap-2.5">
+                <button
+                  type="button"
+                  onClick={loadHistory}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-[#141412] dark:text-[#F3F2EC] bg-white dark:bg-[#151513] border border-[#DFDDD4] dark:border-[#2C2B27] rounded-md hover:border-[#C84B16] dark:hover:border-[#E96832] cursor-pointer"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  <span>Refresh Live Data</span>
+                </button>
                 {data.storageDriver === 'supabase' && data.currentUser?.role === 'admin' && (
                   <button
                     type="button"
@@ -325,13 +338,15 @@ export function BackendHistoryPage() {
             {/* Supabase Persistence Banner */}
             <div
               className={`p-4 rounded-xl border flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs ${
-                data.storageDriver === 'supabase'
+                data.supabaseStatus?.lastError
+                  ? 'border-[#FCA5A5] dark:border-[#7F1D1D] bg-[#FEF2F2] dark:bg-[#2B1515] text-[#DC2626] dark:text-[#F87171]'
+                  : data.storageDriver === 'supabase'
                   ? 'border-[#BBF7D0] dark:border-[#14532D] bg-[#F0FDF4] dark:bg-[#112619] text-[#166534] dark:text-[#86EFAC]'
                   : 'border-[#E4E2DA] dark:border-[#272623] bg-white dark:bg-[#151513] text-[#52524E] dark:text-[#B8B6AE]'
               }`}
             >
               <div className="flex items-start gap-2.5">
-                {data.storageDriver === 'supabase' ? (
+                {data.storageDriver === 'supabase' && !data.supabaseStatus?.lastError ? (
                   <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
                 ) : (
                   <Database className="w-4 h-4 shrink-0 mt-0.5 text-[#C84B16] dark:text-[#E96832]" />
@@ -344,7 +359,15 @@ export function BackendHistoryPage() {
                       </p>
                       <p className="opacity-90">
                         Seeded Bengaluru orders and newly placed orders automatically sync into your Supabase project tables.
+                        {data.supabaseStatus?.keyRole === 'anon'
+                          ? ' Note: An anon/publishable key is configured; for tables with Row Level Security enabled, set SUPABASE_SERVICE_ROLE_KEY in Secrets.'
+                          : ''}
                       </p>
+                      {data.supabaseStatus?.lastError && (
+                        <p className="font-semibold pt-1">
+                          Last Supabase warning: {data.supabaseStatus.lastError}
+                        </p>
+                      )}
                     </>
                   ) : data.supabaseStatus?.configured && data.supabaseStatus.lastError ? (
                     <>

@@ -40,7 +40,7 @@ function parseArray(val: unknown): string[] {
   return [];
 }
 
-export function createSupabaseClientIfConfigured(): SupabaseClient | null {
+function resolveSupabaseEnv(): { url: string; key: string } {
   const url = (
     process.env.SUPABASE_URL ||
     process.env.VITE_SUPABASE_URL ||
@@ -55,6 +55,31 @@ export function createSupabaseClientIfConfigured(): SupabaseClient | null {
     process.env.VITE_SUPABASE_ANON_KEY ||
     ''
   ).trim();
+  return { url, key };
+}
+
+export function detectSupabaseKeyRole(): 'service_role' | 'anon' | 'unknown' | 'unconfigured' {
+  const { url, key } = resolveSupabaseEnv();
+  if (!url || !key || !url.startsWith('https://')) return 'unconfigured';
+  if (key.startsWith('sb_secret_')) return 'service_role';
+  if (key.startsWith('sb_publishable_')) return 'anon';
+  const parts = key.split('.');
+  if (parts.length === 3 && parts[1]) {
+    try {
+      const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8')) as {
+        role?: unknown;
+      };
+      if (payload.role === 'service_role') return 'service_role';
+      if (payload.role === 'anon') return 'anon';
+    } catch {
+      return 'unknown';
+    }
+  }
+  return 'unknown';
+}
+
+export function createSupabaseClientIfConfigured(): SupabaseClient | null {
+  const { url, key } = resolveSupabaseEnv();
   if (!url || !key || !url.startsWith('https://')) {
     return null;
   }
@@ -69,6 +94,59 @@ export class SupabaseStore {
 
   constructor(client: SupabaseClient) {
     this.client = client;
+  }
+
+  async getDiagnostics(): Promise<{
+    keyRole: 'service_role' | 'anon' | 'unknown' | 'unconfigured';
+    counts: {
+      kitchens: number;
+      menuItems: number;
+      accounts: number;
+      orders: number;
+      orderItems: number;
+      groupOrders: number;
+      customerProfiles: number;
+      savedAddresses: number;
+      favorites: number;
+    };
+  }> {
+    await this.ensureSeeded();
+    const tables = [
+      'kitchens',
+      'menu_items',
+      'accounts',
+      'orders',
+      'order_items',
+      'group_orders',
+      'customer_profiles',
+      'saved_addresses',
+      'favorites',
+    ] as const;
+
+    const results = await Promise.all(
+      tables.map((t) => this.client.from(t).select('*', { count: 'exact', head: true }))
+    );
+
+    const getCount = (idx: number): number => {
+      const res = results[idx];
+      if (res.error) throw new Error(`${tables[idx]} count failed: ${res.error.message}`);
+      return res.count ?? 0;
+    };
+
+    return {
+      keyRole: detectSupabaseKeyRole(),
+      counts: {
+        kitchens: getCount(0),
+        menuItems: getCount(1),
+        accounts: getCount(2),
+        orders: getCount(3),
+        orderItems: getCount(4),
+        groupOrders: getCount(5),
+        customerProfiles: getCount(6),
+        savedAddresses: getCount(7),
+        favorites: getCount(8),
+      },
+    };
   }
 
   async ensureSeeded(): Promise<void> {
@@ -410,9 +488,11 @@ export class SupabaseStore {
         .insert(kitchenRow)
         .select('id')
         .single();
-      if (kErr || !insertedKitchen) continue;
+      if (kErr || !insertedKitchen) {
+        throw new Error(`Failed to seed kitchen ${kitchenRow.name}: ${kErr?.message || 'unknown error'}`);
+      }
 
-      await this.client
+      const { error: mErr } = await this.client
         .from('menu_items')
         .insert(
           items.map((item) => ({
@@ -421,9 +501,12 @@ export class SupabaseStore {
             image_url: SUPABASE_DISH_IMAGES[item.name] ?? kitchenRow.image_url,
           }))
         );
+      if (mErr) {
+        throw new Error(`Failed to seed menu items for ${kitchenRow.name}: ${mErr.message}`);
+      }
     }
 
-    await this.client.from('accounts').upsert([
+    const { error: acctErr } = await this.client.from('accounts').upsert([
       {
         full_name: 'Aarav Kulkarni',
         email: 'aarav.k@bengalurumail.in',
@@ -465,8 +548,9 @@ export class SupabaseStore {
         assigned_kitchen_name: null,
       },
     ], { onConflict: 'email' });
+    if (acctErr) throw new Error(`Failed to seed accounts: ${acctErr.message}`);
 
-    await this.client.from('customer_profiles').upsert({
+    const { error: profErr } = await this.client.from('customer_profiles').upsert({
       customer_key: 'default',
       full_name: 'Aarav Kulkarni',
       phone: '+91 98450 22190',
@@ -474,8 +558,9 @@ export class SupabaseStore {
       strict_guardrail: true,
       dietary_preference: 'No preference',
     }, { onConflict: 'customer_key' });
+    if (profErr) throw new Error(`Failed to seed default profile: ${profErr.message}`);
 
-    await this.client.from('saved_addresses').insert([
+    const { error: addrErr } = await this.client.from('saved_addresses').insert([
       {
         customer_key: 'default',
         label: 'Home — Indiranagar',
@@ -497,6 +582,7 @@ export class SupabaseStore {
         is_default: false,
       },
     ]);
+    if (addrErr) throw new Error(`Failed to seed saved addresses: ${addrErr.message}`);
 
     await this.syncLocalHistoryToSupabase();
     this.seeded = true;
@@ -507,22 +593,26 @@ export class SupabaseStore {
     const localKeys = listSqliteOrderCustomerKeys();
     const localGroups = listSqliteGroupOrders();
 
-    const [{ data: supaKitchens }, { data: supaMenuItems }, { data: existingOrders }, { data: existingGroups }] =
-      await Promise.all([
-        this.client.from('kitchens').select('id, name'),
-        this.client.from('menu_items').select('id, kitchen_id, name'),
-        this.client.from('orders').select('order_code'),
-        this.client.from('group_orders').select('code'),
-      ]);
+    const [kitchensRes, menuRes, ordersRes, groupsRes] = await Promise.all([
+      this.client.from('kitchens').select('id, name'),
+      this.client.from('menu_items').select('id, kitchen_id, name'),
+      this.client.from('orders').select('order_code'),
+      this.client.from('group_orders').select('code'),
+    ]);
+
+    if (kitchensRes.error) throw new Error(`Supabase kitchens read failed: ${kitchensRes.error.message}`);
+    if (menuRes.error) throw new Error(`Supabase menu_items read failed: ${menuRes.error.message}`);
+    if (ordersRes.error) throw new Error(`Supabase orders read failed: ${ordersRes.error.message}`);
+    if (groupsRes.error) throw new Error(`Supabase group_orders read failed: ${groupsRes.error.message}`);
 
     const kitchenIdByName = new Map<string, number>(
-      (supaKitchens ?? []).map((k) => [String(k.name), Number(k.id)])
+      (kitchensRes.data ?? []).map((k) => [String(k.name), Number(k.id)])
     );
     const menuIdByKitchenAndName = new Map<string, number>(
-      (supaMenuItems ?? []).map((m) => [`${Number(m.kitchen_id)}:${String(m.name)}`, Number(m.id)])
+      (menuRes.data ?? []).map((m) => [`${Number(m.kitchen_id)}:${String(m.name)}`, Number(m.id)])
     );
-    const existingOrderCodes = new Set((existingOrders ?? []).map((o) => String(o.order_code)));
-    const existingGroupCodes = new Set((existingGroups ?? []).map((g) => String(g.code)));
+    const existingOrderCodes = new Set((ordersRes.data ?? []).map((o) => String(o.order_code)));
+    const existingGroupCodes = new Set((groupsRes.data ?? []).map((g) => String(g.code)));
 
     let syncedOrders = 0;
     for (const order of localOrders) {
@@ -563,10 +653,12 @@ export class SupabaseStore {
         .select('id')
         .single();
 
-      if (oErr || !insertedOrder) continue;
+      if (oErr || !insertedOrder) {
+        throw new Error(`Failed to sync order ${order.orderCode}: ${oErr?.message || 'insert returned empty'}`);
+      }
 
       if (order.items.length > 0) {
-        await this.client.from('order_items').insert(
+        const { error: oiErr } = await this.client.from('order_items').insert(
           order.items.map((item) => ({
             order_id: insertedOrder.id,
             menu_item_id:
@@ -578,6 +670,9 @@ export class SupabaseStore {
             allergens_json: item.allergens,
           }))
         );
+        if (oiErr) {
+          throw new Error(`Failed to sync items for order ${order.orderCode}: ${oiErr.message}`);
+        }
       }
       syncedOrders += 1;
     }
@@ -602,7 +697,9 @@ export class SupabaseStore {
         .select('id')
         .single();
 
-      if (gErr || !insertedGrp) continue;
+      if (gErr || !insertedGrp) {
+        throw new Error(`Failed to sync group order ${grp.code}: ${gErr?.message || 'insert returned empty'}`);
+      }
 
       const mappedGroupItems = grp.items
         .map((item) => {
@@ -619,7 +716,10 @@ export class SupabaseStore {
         .filter((r): r is NonNullable<typeof r> => r !== null);
 
       if (mappedGroupItems.length > 0) {
-        await this.client.from('group_order_items').insert(mappedGroupItems);
+        const { error: giErr } = await this.client.from('group_order_items').insert(mappedGroupItems);
+        if (giErr) {
+          throw new Error(`Failed to sync group order items for ${grp.code}: ${giErr.message}`);
+        }
       }
       syncedGroupOrders += 1;
     }
@@ -746,10 +846,11 @@ export class SupabaseStore {
     }
   ): Promise<SavedAddress[]> {
     if (payload.isDefault) {
-      await this.client
+      const { error: resetErr } = await this.client
         .from('saved_addresses')
         .update({ is_default: false })
         .eq('customer_key', customerKey);
+      if (resetErr) throw new Error(resetErr.message);
     }
 
     const { error } = await this.client.from('saved_addresses').insert({
@@ -767,39 +868,48 @@ export class SupabaseStore {
   }
 
   async setDefaultAddress(customerKey: string, addressId: number): Promise<SavedAddress[]> {
-    await this.client
+    const { error: clearErr } = await this.client
       .from('saved_addresses')
       .update({ is_default: false })
       .eq('customer_key', customerKey);
-    await this.client
+    if (clearErr) throw new Error(clearErr.message);
+
+    const { error: setErr } = await this.client
       .from('saved_addresses')
       .update({ is_default: true })
       .eq('id', addressId)
       .eq('customer_key', customerKey);
+    if (setErr) throw new Error(setErr.message);
     return this.listAddresses(customerKey);
   }
 
   async deleteAddress(customerKey: string, addressId: number): Promise<SavedAddress[]> {
-    await this.client
+    const { error } = await this.client
       .from('saved_addresses')
       .delete()
       .eq('id', addressId)
       .eq('customer_key', customerKey);
+    if (error) throw new Error(error.message);
     return this.listAddresses(customerKey);
   }
 
   async toggleFavorite(customerKey: string, kitchenId: number): Promise<number[]> {
-    const { data } = await this.client
+    const { data, error: fetchErr } = await this.client
       .from('favorites')
       .select('id')
       .eq('customer_key', customerKey)
       .eq('kitchen_id', kitchenId)
       .maybeSingle();
+    if (fetchErr) throw new Error(fetchErr.message);
 
     if (data) {
-      await this.client.from('favorites').delete().eq('id', data.id);
+      const { error: delErr } = await this.client.from('favorites').delete().eq('id', data.id);
+      if (delErr) throw new Error(delErr.message);
     } else {
-      await this.client.from('favorites').insert({ customer_key: customerKey, kitchen_id: kitchenId });
+      const { error: insErr } = await this.client
+        .from('favorites')
+        .insert({ customer_key: customerKey, kitchen_id: kitchenId });
+      if (insErr) throw new Error(insErr.message);
     }
     return this.listFavoriteKitchenIds(customerKey);
   }
@@ -890,13 +1000,14 @@ export class SupabaseStore {
   }
 
   async setAccountPasswordHash(accountId: number, passwordHash: string): Promise<AuthUser | null> {
-    const { data } = await this.client
+    const { data, error } = await this.client
       .from('accounts')
       .update({ password_hash: passwordHash })
       .eq('id', accountId)
       .is('password_hash', null)
       .select('id')
       .maybeSingle();
+    if (error) throw new Error(error.message);
     if (!data) return null;
     return this.getAccountById(accountId);
   }
@@ -947,7 +1058,7 @@ export class SupabaseStore {
     accountId: number,
     payload: { role: AccountRole; status: AccountStatus; assignedKitchenName: string | null }
   ): Promise<AccountRecord | null> {
-    const { data } = await this.client
+    const { data, error } = await this.client
       .from('accounts')
       .update({
         role: payload.role,
@@ -957,6 +1068,7 @@ export class SupabaseStore {
       .eq('id', accountId)
       .select('id, full_name, email, phone, role, status, assigned_kitchen_name, created_at')
       .maybeSingle();
+    if (error) throw new Error(error.message);
     if (!data) return null;
     return {
       id: Number(data.id),
@@ -1306,19 +1418,27 @@ export class SupabaseStore {
       throw new Error(oErr?.message || 'Failed to insert order.');
     }
 
-    await this.client
+    const { error: oiErr } = await this.client
       .from('order_items')
       .insert(resolvedItems.map((i) => ({ ...i, order_id: createdOrder.id })));
+    if (oiErr) {
+      await this.client.from('orders').delete().eq('id', createdOrder.id);
+      throw new Error(`Failed to insert order items: ${oiErr.message}`);
+    }
 
     if (input.groupOrderCode) {
-      await this.client
+      const { error: grpErr } = await this.client
         .from('group_orders')
         .update({ status: 'ordered' })
         .eq('code', input.groupOrderCode);
+      if (grpErr) throw new Error(`Failed to finalize group order: ${grpErr.message}`);
     }
 
     const orders = await this.listOrders();
-    const order = orders.find((o) => o.id === Number(createdOrder.id))!;
+    const order = orders.find((o) => o.id === Number(createdOrder.id));
+    if (!order) {
+      throw new Error('Order was written but could not be read back from Supabase.');
+    }
     return { ok: true, order };
   }
 
@@ -1332,7 +1452,7 @@ export class SupabaseStore {
       cancelled: 0,
     };
 
-    const { data } = await this.client
+    const { data, error } = await this.client
       .from('orders')
       .update({
         status,
@@ -1343,6 +1463,7 @@ export class SupabaseStore {
       .select('id')
       .maybeSingle();
 
+    if (error) throw new Error(error.message);
     if (!data) return null;
     const orders = await this.listOrders();
     return orders.find((o) => o.id === orderId) ?? null;
@@ -1351,12 +1472,13 @@ export class SupabaseStore {
   async cancelOrder(
     orderId: number
   ): Promise<{ ok: true; order: OrderRecord } | { ok: false; status: number; error: string }> {
-    const { data: existing } = await this.client
+    const { data: existing, error: fetchErr } = await this.client
       .from('orders')
       .select('id, status')
       .eq('id', orderId)
       .maybeSingle();
 
+    if (fetchErr) throw new Error(fetchErr.message);
     if (!existing) return { ok: false, status: 404, error: 'Order not found.' };
     if (existing.status !== 'placed' && existing.status !== 'accepted') {
       return {
@@ -1366,13 +1488,16 @@ export class SupabaseStore {
       };
     }
 
-    await this.client
+    const { error: updErr } = await this.client
       .from('orders')
       .update({ status: 'cancelled', estimated_minutes: 0, updated_at: new Date().toISOString() })
       .eq('id', orderId);
+    if (updErr) throw new Error(updErr.message);
 
     const orders = await this.listOrders();
-    return { ok: true, order: orders.find((o) => o.id === orderId)! };
+    const updated = orders.find((o) => o.id === orderId);
+    if (!updated) throw new Error('Order cancelled but failed to read back from Supabase.');
+    return { ok: true, order: updated };
   }
 
   async submitOrderFeedback(
@@ -1380,15 +1505,16 @@ export class SupabaseStore {
     rating: number,
     feedbackText: string
   ): Promise<OrderRecord | null> {
-    const { data: order } = await this.client
+    const { data: order, error: fetchErr } = await this.client
       .from('orders')
       .select('id, kitchen_id')
       .eq('id', orderId)
       .maybeSingle();
 
+    if (fetchErr) throw new Error(fetchErr.message);
     if (!order) return null;
 
-    await this.client
+    const { error: fbErr } = await this.client
       .from('orders')
       .update({
         rating,
@@ -1396,6 +1522,7 @@ export class SupabaseStore {
         updated_at: new Date().toISOString(),
       })
       .eq('id', orderId);
+    if (fbErr) throw new Error(fbErr.message);
 
     const { data: kitchen } = await this.client
       .from('kitchens')
@@ -1408,10 +1535,11 @@ export class SupabaseStore {
       const nextRating = Number(
         ((Number(kitchen.rating) * Number(kitchen.review_count) + rating) / nextCount).toFixed(2)
       );
-      await this.client
+      const { error: kUpdErr } = await this.client
         .from('kitchens')
         .update({ rating: nextRating, review_count: nextCount })
         .eq('id', order.kitchen_id);
+      if (kUpdErr) throw new Error(kUpdErr.message);
     }
 
     const orders = await this.listOrders();
@@ -1438,7 +1566,8 @@ export class SupabaseStore {
       .select('id')
       .single();
 
-    if (error || !data) return null;
+    if (error) throw new Error(error.message);
+    if (!data) return null;
     const all = await this.listGroupOrders();
     return all.find((g) => g.id === Number(data.id)) ?? null;
   }
@@ -1447,62 +1576,70 @@ export class SupabaseStore {
     code: string,
     input: { participantName: string; menuItemId: number; quantity: number; allergyNote: string }
   ): Promise<{ ok: true; groupOrder: GroupOrder } | { ok: false; status: number; error: string }> {
-    const { data: grp } = await this.client
+    const { data: grp, error: grpErr } = await this.client
       .from('group_orders')
       .select('*')
       .eq('code', code)
       .maybeSingle();
 
+    if (grpErr) throw new Error(grpErr.message);
     if (!grp) return { ok: false, status: 404, error: 'Group order session not found.' };
     if (grp.status !== 'open') return { ok: false, status: 400, error: 'This group order is already finalized.' };
 
-    const { data: menuItem } = await this.client
+    const { data: menuItem, error: mErr } = await this.client
       .from('menu_items')
       .select('*')
       .eq('id', input.menuItemId)
       .eq('kitchen_id', grp.kitchen_id)
       .maybeSingle();
 
+    if (mErr) throw new Error(mErr.message);
     if (!menuItem) return { ok: false, status: 400, error: 'Dish does not belong to this group order kitchen.' };
     if (!menuItem.is_available) return { ok: false, status: 400, error: 'This dish is currently unavailable.' };
 
-    await this.client.from('group_order_items').insert({
+    const { error: insErr } = await this.client.from('group_order_items').insert({
       group_order_id: grp.id,
       participant_name: input.participantName,
       menu_item_id: input.menuItemId,
       quantity: input.quantity,
       allergy_note: input.allergyNote,
     });
+    if (insErr) throw new Error(insErr.message);
 
     const all = await this.listGroupOrders();
-    return { ok: true, groupOrder: all.find((g) => g.code === code)! };
+    const updated = all.find((g) => g.code === code);
+    if (!updated) throw new Error('Group item saved but failed to reload group order.');
+    return { ok: true, groupOrder: updated };
   }
 
   async removeGroupOrderItem(code: string, itemId: number): Promise<GroupOrder | null> {
-    const { data: grp } = await this.client
+    const { data: grp, error: grpErr } = await this.client
       .from('group_orders')
       .select('id, status')
       .eq('code', code)
       .maybeSingle();
+    if (grpErr) throw new Error(grpErr.message);
     if (!grp || grp.status !== 'open') return null;
 
-    await this.client
+    const { error: delErr } = await this.client
       .from('group_order_items')
       .delete()
       .eq('id', itemId)
       .eq('group_order_id', grp.id);
+    if (delErr) throw new Error(delErr.message);
 
     const all = await this.listGroupOrders();
     return all.find((g) => g.code === code) ?? null;
   }
 
   async updateGroupOrderSplitMode(code: string, splitMode: SplitMode): Promise<GroupOrder | null> {
-    const { data } = await this.client
+    const { data, error } = await this.client
       .from('group_orders')
       .update({ split_mode: splitMode })
       .eq('code', code)
       .select('id')
       .maybeSingle();
+    if (error) throw new Error(error.message);
     if (!data) return null;
 
     const all = await this.listGroupOrders();
@@ -1510,12 +1647,13 @@ export class SupabaseStore {
   }
 
   async updateKitchenCapacity(kitchenId: number, capacityStatus: CapacityStatus): Promise<Kitchen | null> {
-    const { data } = await this.client
+    const { data, error } = await this.client
       .from('kitchens')
       .update({ capacity_status: capacityStatus })
       .eq('id', kitchenId)
       .select('id')
       .maybeSingle();
+    if (error) throw new Error(error.message);
     if (!data) return null;
 
     const all = await this.listKitchens();
@@ -1534,7 +1672,7 @@ export class SupabaseStore {
       capacityStatus: CapacityStatus;
     }
   ): Promise<Kitchen | null> {
-    const { data } = await this.client
+    const { data, error } = await this.client
       .from('kitchens')
       .update({
         name: input.name,
@@ -1548,6 +1686,7 @@ export class SupabaseStore {
       .eq('id', kitchenId)
       .select('id')
       .maybeSingle();
+    if (error) throw new Error(error.message);
     if (!data) return null;
 
     const all = await this.listKitchens();
@@ -1589,7 +1728,8 @@ export class SupabaseStore {
       .select('*')
       .single();
 
-    if (error || !data) return null;
+    if (error) throw new Error(error.message);
+    if (!data) return null;
     return {
       id: Number(data.id),
       kitchenId: Number(data.kitchen_id),
@@ -1632,13 +1772,14 @@ export class SupabaseStore {
       updatePayload.image_url = input.imageUrl.trim();
     }
 
-    const { data } = await this.client
+    const { data, error } = await this.client
       .from('menu_items')
       .update(updatePayload)
       .eq('id', itemId)
       .select('*')
       .maybeSingle();
 
+    if (error) throw new Error(error.message);
     if (!data) return null;
     return {
       id: Number(data.id),
@@ -1660,16 +1801,18 @@ export class SupabaseStore {
 
   async deleteMenuItem(itemId: number): Promise<boolean> {
     const { error } = await this.client.from('menu_items').delete().eq('id', itemId);
-    return !error;
+    if (error) throw new Error(error.message);
+    return true;
   }
 
   async toggleMenuItemAvailability(itemId: number, isAvailable: boolean): Promise<MenuItem | null> {
-    const { data } = await this.client
+    const { data, error } = await this.client
       .from('menu_items')
       .update({ is_available: isAvailable })
       .eq('id', itemId)
       .select('*')
       .maybeSingle();
+    if (error) throw new Error(error.message);
     if (!data) return null;
     return {
       id: Number(data.id),

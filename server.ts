@@ -66,25 +66,39 @@ function extractRequestToken(req: Request): string | null {
   return parseCookieToken(req.headers.cookie);
 }
 
-function setSessionCookie(res: Response, token: string): void {
+function isHttpsRequest(req: Request): boolean {
+  const proto = req.header('x-forwarded-proto') || '';
+  return req.secure || proto.split(',')[0]?.trim() === 'https';
+}
+
+function setSessionCookie(req: Request, res: Response, token: string): void {
+  const https = isHttpsRequest(req);
   const parts = [
     `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
     'Path=/',
     'HttpOnly',
-    'SameSite=Lax',
+    https ? 'SameSite=None' : 'SameSite=Lax',
     `Max-Age=${24 * 60 * 60}`,
   ];
-  if (process.env.NODE_ENV === 'production') {
+  if (https || process.env.NODE_ENV === 'production') {
     parts.push('Secure');
   }
   res.setHeader('Set-Cookie', parts.join('; '));
 }
 
-function clearSessionCookie(res: Response): void {
-  res.setHeader(
-    'Set-Cookie',
-    `${SESSION_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`
-  );
+function clearSessionCookie(req: Request, res: Response): void {
+  const https = isHttpsRequest(req);
+  const parts = [
+    `${SESSION_COOKIE_NAME}=`,
+    'Path=/',
+    'HttpOnly',
+    https ? 'SameSite=None' : 'SameSite=Lax',
+    'Max-Age=0',
+  ];
+  if (https || process.env.NODE_ENV === 'production') {
+    parts.push('Secure');
+  }
+  res.setHeader('Set-Cookie', parts.join('; '));
 }
 
 function getGuestKey(req: Request): string {
@@ -169,8 +183,16 @@ async function startServer(): Promise<void> {
     }
   });
 
-  app.get('/api/health', (_req: Request, res: Response) => {
-    res.json({ ok: true });
+  app.get('/api/health', async (_req: Request, res: Response) => {
+    try {
+      const diagnostics = await store.getHealthDiagnostics();
+      res.json(diagnostics);
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Health check failed.',
+      });
+    }
   });
 
   app.get('/api/auth/roles-summary', async (_req: Request, res: Response) => {
@@ -227,7 +249,7 @@ async function startServer(): Promise<void> {
         assignedKitchenName: account.assignedKitchenName,
       };
       const token = signSessionToken({ id: user.id, email: user.email, role: user.role });
-      setSessionCookie(res, token);
+      setSessionCookie(req, res, token);
       res.json({ token, user });
     } catch (err) {
       console.error('Login error:', err);
@@ -270,7 +292,7 @@ async function startServer(): Promise<void> {
         email: updatedUser.email,
         role: updatedUser.role,
       });
-      setSessionCookie(res, token);
+      setSessionCookie(req, res, token);
       res.json({ token, user: updatedUser });
     } catch (err) {
       console.error('Claim password error:', err);
@@ -324,16 +346,16 @@ async function startServer(): Promise<void> {
         email: result.user.email,
         role: result.user.role,
       });
-      setSessionCookie(res, token);
+      setSessionCookie(req, res, token);
       res.status(201).json({ token, user: result.user });
     } catch (err) {
       console.error('Register error:', err);
-      res.status(500).json({ error: 'Unable to create account.' });
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to create account.' });
     }
   });
 
-  app.post('/api/auth/logout', (_req: Request, res: Response) => {
-    clearSessionCookie(res);
+  app.post('/api/auth/logout', (req: Request, res: Response) => {
+    clearSessionCookie(req, res);
     res.json({ ok: true });
   });
 
@@ -562,7 +584,9 @@ async function startServer(): Promise<void> {
       res.status(201).json({ order: result.order });
     } catch (err) {
       console.error('Place order error:', err);
-      res.status(500).json({ error: 'Unable to place order. Please try again.' });
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to place order. Please try again.',
+      });
     }
   });
 

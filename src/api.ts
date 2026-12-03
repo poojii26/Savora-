@@ -17,11 +17,47 @@ import type {
   SplitMode,
 } from './types.ts';
 
-let authToken: string | null = null;
-const GUEST_CLIENT_ID = `guest_${Math.random().toString(36).slice(2, 10)}`;
+const AUTH_TOKEN_STORAGE_KEY = 'savora_auth_token';
+const GUEST_CLIENT_STORAGE_KEY = 'savora_guest_client_id';
+
+function readStoredString(key: string): string | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    return window.localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredString(key: string, value: string | null): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if (value === null) {
+      window.localStorage.removeItem(key);
+    } else {
+      window.localStorage.setItem(key, value);
+    }
+  } catch {
+    // Ignore storage errors in restricted privacy contexts
+  }
+}
+
+function getOrCreateGuestClientId(): string {
+  const existing = readStoredString(GUEST_CLIENT_STORAGE_KEY);
+  if (existing && /^guest_[a-zA-Z0-9_-]{4,32}$/.test(existing)) {
+    return existing;
+  }
+  const generated = `guest_${Math.random().toString(36).slice(2, 10)}`;
+  writeStoredString(GUEST_CLIENT_STORAGE_KEY, generated);
+  return generated;
+}
+
+let authToken: string | null = readStoredString(AUTH_TOKEN_STORAGE_KEY);
+const GUEST_CLIENT_ID = getOrCreateGuestClientId();
 
 export function setAuthToken(token: string | null): void {
   authToken = token;
+  writeStoredString(AUTH_TOKEN_STORAGE_KEY, token);
 }
 
 export function getAuthToken(): string | null {

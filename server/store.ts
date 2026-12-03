@@ -1,6 +1,10 @@
 import 'dotenv/config';
 import * as sqliteDb from './db.ts';
-import { createSupabaseClientIfConfigured, SupabaseStore } from './supabase-store.ts';
+import {
+  createSupabaseClientIfConfigured,
+  detectSupabaseKeyRole,
+  SupabaseStore,
+} from './supabase-store.ts';
 import type {
   AccountRecord,
   AccountRole,
@@ -25,12 +29,12 @@ let lastSupabaseError: string | null = null;
 const supabaseClient = createSupabaseClientIfConfigured();
 if (supabaseClient) {
   supabaseStore = new SupabaseStore(supabaseClient);
-  console.log('Savora backend configured to use Supabase.');
+  console.log(`Savora backend configured to use Supabase (key role: ${detectSupabaseKeyRole()}).`);
 } else {
   console.log('Savora backend running with local SQLite persistence (data/savora.db).');
 }
 
-async function withStore<T>(
+async function readWithStore<T>(
   supaFn: (s: SupabaseStore) => Promise<T>,
   sqliteFn: () => T
 ): Promise<T> {
@@ -43,17 +47,93 @@ async function withStore<T>(
     return result;
   } catch (err) {
     lastSupabaseError = err instanceof Error ? err.message : 'Supabase operation failed.';
-    console.warn('Supabase operation failed, falling back to local SQLite:', err);
+    console.warn('Supabase read/seed failed, falling back to local SQLite:', err);
     return sqliteFn();
   }
 }
 
+async function writeWithStore<T>(
+  supaFn: (s: SupabaseStore) => Promise<T>,
+  sqliteFn: () => T
+): Promise<T> {
+  if (!supabaseStore) {
+    return sqliteFn();
+  }
+  try {
+    await supabaseStore.ensureSeeded();
+    const result = await supaFn(supabaseStore);
+    lastSupabaseError = null;
+    return result;
+  } catch (err) {
+    const rawMsg = err instanceof Error ? err.message : 'Supabase write failed.';
+    const keyRole = detectSupabaseKeyRole();
+    const hint =
+      keyRole === 'anon'
+        ? ' (Detected anon/publishable key — use SUPABASE_SERVICE_ROLE_KEY or disable RLS on Savora tables.)'
+        : '';
+    lastSupabaseError = `${rawMsg}${hint}`;
+    console.error('Supabase write failed (no SQLite fallback to prevent data split):', lastSupabaseError);
+    throw new Error(lastSupabaseError);
+  }
+}
+
 export const store = {
-  getSupabaseStatus: (): { configured: boolean; connected: boolean; lastError: string | null } => ({
+  getSupabaseStatus: (): {
+    configured: boolean;
+    connected: boolean;
+    keyRole: 'service_role' | 'anon' | 'unknown' | 'unconfigured';
+    lastError: string | null;
+  } => ({
     configured: Boolean(supabaseStore),
     connected: Boolean(supabaseStore) && lastSupabaseError === null,
+    keyRole: detectSupabaseKeyRole(),
     lastError: lastSupabaseError,
   }),
+
+  getHealthDiagnostics: async (): Promise<{
+    ok: boolean;
+    storageDriver: 'supabase' | 'sqlite';
+    supabaseStatus: {
+      configured: boolean;
+      connected: boolean;
+      keyRole: 'service_role' | 'anon' | 'unknown' | 'unconfigured';
+      lastError: string | null;
+    };
+    counts: Record<string, number> | null;
+  }> => {
+    if (!supabaseStore) {
+      return {
+        ok: true,
+        storageDriver: 'sqlite',
+        supabaseStatus: store.getSupabaseStatus(),
+        counts: null,
+      };
+    }
+    try {
+      const diag = await supabaseStore.getDiagnostics();
+      lastSupabaseError = null;
+      return {
+        ok: true,
+        storageDriver: 'supabase',
+        supabaseStatus: {
+          configured: true,
+          connected: true,
+          keyRole: diag.keyRole,
+          lastError: null,
+        },
+        counts: diag.counts,
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Supabase diagnostics failed.';
+      lastSupabaseError = msg;
+      return {
+        ok: true,
+        storageDriver: 'sqlite',
+        supabaseStatus: store.getSupabaseStatus(),
+        counts: null,
+      };
+    }
+  },
 
   syncLocalHistoryToSupabase: async (): Promise<{
     ok: boolean;
@@ -82,19 +162,19 @@ export const store = {
   },
 
   getBootstrapData: (customerKey: string, currentUser: AuthUser | null = null): Promise<BootstrapPayload> =>
-    withStore(
+    readWithStore(
       (s) => s.getBootstrapData(customerKey, currentUser),
       () => sqliteDb.getBootstrapData(customerKey, currentUser)
     ),
 
   getRoleHints: (): Promise<RoleHint[]> =>
-    withStore(
+    readWithStore(
       (s) => s.getRoleHints(),
       () => sqliteDb.getRoleHints()
     ),
 
   getAccountById: (id: number): Promise<AuthUser | null> =>
-    withStore(
+    readWithStore(
       (s) => s.getAccountById(id),
       () => sqliteDb.getAccountById(id)
     ),
@@ -102,13 +182,13 @@ export const store = {
   getAccountByEmailWithHash: (
     email: string
   ): Promise<(AuthUser & { passwordHash: string | null }) | null> =>
-    withStore(
+    readWithStore(
       (s) => s.getAccountByEmailWithHash(email),
       () => sqliteDb.getAccountByEmailWithHash(email)
     ),
 
   setAccountPasswordHash: (accountId: number, passwordHash: string): Promise<AuthUser | null> =>
-    withStore(
+    writeWithStore(
       (s) => s.setAccountPasswordHash(accountId, passwordHash),
       () => sqliteDb.setAccountPasswordHash(accountId, passwordHash)
     ),
@@ -121,25 +201,25 @@ export const store = {
     assignedKitchenName: string | null;
     passwordHash: string;
   }): Promise<{ ok: true; user: AuthUser } | { ok: false; status: number; error: string }> =>
-    withStore(
+    writeWithStore(
       (s) => s.registerAccount(input),
       () => sqliteDb.registerAccount(input)
     ),
 
   getOrderMeta: (orderId: number): Promise<{ kitchenName: string; customerKey: string } | null> =>
-    withStore(
+    readWithStore(
       (s) => s.getOrderMeta(orderId),
       () => sqliteDb.getOrderMeta(orderId)
     ),
 
   getKitchenNameById: (kitchenId: number): Promise<string | null> =>
-    withStore(
+    readWithStore(
       (s) => s.getKitchenNameById(kitchenId),
       () => sqliteDb.getKitchenNameById(kitchenId)
     ),
 
   getMenuItemKitchenName: (itemId: number): Promise<string | null> =>
-    withStore(
+    readWithStore(
       (s) => s.getMenuItemKitchenName(itemId),
       () => sqliteDb.getMenuItemKitchenName(itemId)
     ),
@@ -154,7 +234,7 @@ export const store = {
       dietaryPreference: string;
     }
   ): Promise<CustomerProfile> =>
-    withStore(
+    writeWithStore(
       (s) => s.updateProfile(customerKey, payload),
       () => sqliteDb.updateProfile(customerKey, payload)
     ),
@@ -171,25 +251,25 @@ export const store = {
       isDefault: boolean;
     }
   ): Promise<SavedAddress[]> =>
-    withStore(
+    writeWithStore(
       (s) => s.createAddress(customerKey, payload),
       () => sqliteDb.createAddress(customerKey, payload)
     ),
 
   setDefaultAddress: (customerKey: string, addressId: number): Promise<SavedAddress[]> =>
-    withStore(
+    writeWithStore(
       (s) => s.setDefaultAddress(customerKey, addressId),
       () => sqliteDb.setDefaultAddress(customerKey, addressId)
     ),
 
   deleteAddress: (customerKey: string, addressId: number): Promise<SavedAddress[]> =>
-    withStore(
+    writeWithStore(
       (s) => s.deleteAddress(customerKey, addressId),
       () => sqliteDb.deleteAddress(customerKey, addressId)
     ),
 
   toggleFavorite: (customerKey: string, kitchenId: number): Promise<number[]> =>
-    withStore(
+    writeWithStore(
       (s) => s.toggleFavorite(customerKey, kitchenId),
       () => sqliteDb.toggleFavorite(customerKey, kitchenId)
     ),
@@ -210,13 +290,13 @@ export const store = {
     splitMode?: SplitMode | null;
     items: { menuItemId: number; quantity: number; participantName?: string | null }[];
   }): Promise<{ ok: true; order: OrderRecord } | { ok: false; status: number; error: string }> =>
-    withStore(
+    writeWithStore(
       (s) => s.placeOrder(input),
       () => sqliteDb.placeOrder(input)
     ),
 
   updateOrderStatus: (orderId: number, status: OrderStatus): Promise<OrderRecord | null> =>
-    withStore(
+    writeWithStore(
       (s) => s.updateOrderStatus(orderId, status),
       () => sqliteDb.updateOrderStatus(orderId, status)
     ),
@@ -224,7 +304,7 @@ export const store = {
   cancelOrder: (
     orderId: number
   ): Promise<{ ok: true; order: OrderRecord } | { ok: false; status: number; error: string }> =>
-    withStore(
+    writeWithStore(
       (s) => s.cancelOrder(orderId),
       () => sqliteDb.cancelOrder(orderId)
     ),
@@ -234,13 +314,13 @@ export const store = {
     rating: number,
     feedbackText: string
   ): Promise<OrderRecord | null> =>
-    withStore(
+    writeWithStore(
       (s) => s.submitOrderFeedback(orderId, rating, feedbackText),
       () => sqliteDb.submitOrderFeedback(orderId, rating, feedbackText)
     ),
 
   listGroupOrders: (): Promise<GroupOrder[]> =>
-    withStore(
+    readWithStore(
       (s) => s.listGroupOrders(),
       () => sqliteDb.listGroupOrders()
     ),
@@ -251,7 +331,7 @@ export const store = {
     hostName: string;
     splitMode: SplitMode;
   }): Promise<GroupOrder | null> =>
-    withStore(
+    writeWithStore(
       (s) => s.createGroupOrder(input),
       () => sqliteDb.createGroupOrder(input)
     ),
@@ -260,25 +340,25 @@ export const store = {
     code: string,
     input: { participantName: string; menuItemId: number; quantity: number; allergyNote: string }
   ): Promise<{ ok: true; groupOrder: GroupOrder } | { ok: false; status: number; error: string }> =>
-    withStore(
+    writeWithStore(
       (s) => s.addGroupOrderItem(code, input),
       () => sqliteDb.addGroupOrderItem(code, input)
     ),
 
   removeGroupOrderItem: (code: string, itemId: number): Promise<GroupOrder | null> =>
-    withStore(
+    writeWithStore(
       (s) => s.removeGroupOrderItem(code, itemId),
       () => sqliteDb.removeGroupOrderItem(code, itemId)
     ),
 
   updateGroupOrderSplitMode: (code: string, splitMode: SplitMode): Promise<GroupOrder | null> =>
-    withStore(
+    writeWithStore(
       (s) => s.updateGroupOrderSplitMode(code, splitMode),
       () => sqliteDb.updateGroupOrderSplitMode(code, splitMode)
     ),
 
   updateKitchenCapacity: (kitchenId: number, capacityStatus: CapacityStatus): Promise<Kitchen | null> =>
-    withStore(
+    writeWithStore(
       (s) => s.updateKitchenCapacity(kitchenId, capacityStatus),
       () => sqliteDb.updateKitchenCapacity(kitchenId, capacityStatus)
     ),
@@ -295,7 +375,7 @@ export const store = {
       capacityStatus: CapacityStatus;
     }
   ): Promise<Kitchen | null> =>
-    withStore(
+    writeWithStore(
       (s) => s.updateKitchen(kitchenId, input),
       () => sqliteDb.updateKitchen(kitchenId, input)
     ),
@@ -313,7 +393,7 @@ export const store = {
       imageUrl?: string;
     }
   ): Promise<MenuItem | null> =>
-    withStore(
+    writeWithStore(
       (s) => s.addMenuItem(kitchenId, input),
       () => sqliteDb.addMenuItem(kitchenId, input)
     ),
@@ -331,19 +411,19 @@ export const store = {
       imageUrl?: string;
     }
   ): Promise<MenuItem | null> =>
-    withStore(
+    writeWithStore(
       (s) => s.updateMenuItem(itemId, input),
       () => sqliteDb.updateMenuItem(itemId, input)
     ),
 
   deleteMenuItem: (itemId: number): Promise<boolean> =>
-    withStore(
+    writeWithStore(
       (s) => s.deleteMenuItem(itemId),
       () => sqliteDb.deleteMenuItem(itemId)
     ),
 
   toggleMenuItemAvailability: (itemId: number, isAvailable: boolean): Promise<MenuItem | null> =>
-    withStore(
+    writeWithStore(
       (s) => s.toggleMenuItemAvailability(itemId, isAvailable),
       () => sqliteDb.toggleMenuItemAvailability(itemId, isAvailable)
     ),
@@ -356,7 +436,7 @@ export const store = {
     description: string;
     prepMinutes: number;
   }): Promise<Kitchen> =>
-    withStore(
+    writeWithStore(
       (s) => s.onboardKitchen(input),
       () => sqliteDb.onboardKitchen(input)
     ),
@@ -365,7 +445,7 @@ export const store = {
     accountId: number,
     payload: { role: AccountRole; status: AccountStatus; assignedKitchenName: string | null }
   ): Promise<AccountRecord | null> =>
-    withStore(
+    writeWithStore(
       (s) => s.updateAccount(accountId, payload),
       () => sqliteDb.updateAccount(accountId, payload)
     ),
